@@ -17,7 +17,6 @@ import (
 	"github.com/blang/semver/v4"
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	commonv1 "github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/apis/common/v1"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/association"
@@ -101,12 +100,10 @@ func newBeatConfig(
 
 	meta = meta.Merge(metadata.Metadata{Labels: resource.GetIdentityLabels()})
 	configSecret := corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        configSecretName,
-			Namespace:   resource.GetNamespace(),
-			Labels:      meta.Labels,
-			Annotations: meta.Annotations,
-		},
+		Name:        configSecretName,
+		Namespace:   resource.GetNamespace(),
+		Labels:      meta.Labels,
+		Annotations: meta.Annotations,
 		Data: map[string][]byte{
 			configFilename: configBytes,
 		},
@@ -176,9 +173,8 @@ func buildOutputConfig(ctx context.Context, client k8s.Client, assoc commonv1.As
 		)
 		outputConfig["ssl.certificate"] = filepath.Join(clientCertDirPath, certificates.CertFileName)
 		outputConfig["ssl.key"] = filepath.Join(clientCertDirPath, certificates.KeyFileName)
-		clientCertVolumeName := fmt.Sprintf("%s-client-cert", caVolumeName(assoc))
 		clientCertVolume = volume.NewSecretVolumeWithMountPath(
-			assocConf.GetClientCertSecretName(), clientCertVolumeName, clientCertDirPath,
+			assocConf.GetClientCertSecretName(), clientCertVolumeName(assoc), clientCertDirPath,
 		)
 	}
 

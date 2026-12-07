@@ -6,12 +6,14 @@ package association
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"maps"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	commonv1 "github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/apis/common/v1"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/certificates"
@@ -52,39 +54,58 @@ func clientCertSecretName(association commonv1.Association, associationName stri
 // ClientCertificateSecretName on the association ref, its contents are copied into the ECK-managed secret. Otherwise,
 // a self-signed client certificate is auto-generated.
 //
-// The ECK-managed secret is always created in the associated resource's namespace with soft-owner labels
-// pointing to the referenced server resource, enabling trust bundle discovery regardless of the cert source.
+// The ECK-managed secret is created in the associated resource's namespace so the client can mount it. Its
+// public certificate is also published as a trust source into the referenced server's namespace.
 //
-// Returns the name of the client certificate secret and results containing requeue and/or error info.
+// Returns the client certificate secret and results containing requeue and/or error info.
 func (r *Reconciler) reconcileClientCertificate(
 	ctx context.Context,
 	association commonv1.Association,
+	referencedObj client.Object,
 	assocMeta metadata.Metadata,
-) (string, *reconciler.Results) {
+) (*certificates.CertificatesSecret, *reconciler.Results) {
 	results := reconciler.NewResult(ctx)
 
 	secretName := clientCertSecretName(association, r.AssociationName)
-
-	// Build soft-owner labels pointing to the referenced server resource.
 	ref := association.AssociationRef()
+
 	extraLabels := map[string]string{
-		reconciler.SoftOwnerNameLabel:      ref.GetName(),
-		reconciler.SoftOwnerNamespaceLabel: ref.GetNamespace(),
-		reconciler.SoftOwnerKindLabel:      r.referencedResourceKind,
-		labels.ClientCertificateLabelName:  "true",
+		labels.ClientCertificateLabelName: "true",
 	}
 
-	if userSecretName := association.AssociationRef().GetClientCertificateSecretName(); userSecretName != "" {
-		if err := ReconcileUserProvidedClientCert(ctx, r.Client, association, assocMeta, secretName, userSecretName, extraLabels); err != nil {
-			return "", results.WithError(err)
+	var clientCertSecret *certificates.CertificatesSecret
+	if userSecretName := ref.GetClientCertificateSecretName(); userSecretName != "" {
+		var err error
+		clientCertSecret, err = ReconcileUserProvidedClientCert(ctx, r.Client, association, assocMeta, secretName, userSecretName, extraLabels)
+		if err != nil {
+			return nil, results.WithError(err)
 		}
-		return secretName, results
+	} else {
+		var certResults *reconciler.Results
+		clientCertSecret, certResults = ReconcileManagedClientCert(ctx, r.Client, association, assocMeta, secretName, extraLabels)
+		results.WithResults(certResults)
+		if certResults.HasError() {
+			return nil, results
+		}
 	}
 
-	return ReconcileManagedClientCert(ctx, r.Client, association, assocMeta, secretName, extraLabels)
+	if err := certificates.RemoveServerSoftOwnerLabels(ctx, r.Client, &clientCertSecret.Secret); err != nil {
+		return nil, results.WithError(err)
+	}
+
+	// Publish the public client certificate into the server namespace as the authoritative trust source.
+	if err := certificates.ReconcileClientCertTrustSource(
+		ctx, r.Client, referencedObj, k8s.ExtractNamespacedName(&clientCertSecret.Secret),
+		clientCertSecret.CertPem(), assocMeta,
+	); err != nil {
+		return nil, results.WithError(err)
+	}
+
+	return clientCertSecret, results
 }
 
 // ReconcileManagedClientCert creates or updates a self-signed client certificate.
+// Returns the client certificate secret and results containing requeue and/or error info.
 func ReconcileManagedClientCert(
 	ctx context.Context,
 	c k8s.Client,
@@ -92,7 +113,7 @@ func ReconcileManagedClientCert(
 	assocMeta metadata.Metadata,
 	secretName string,
 	extraLabels map[string]string,
-) (string, *reconciler.Results) {
+) (*certificates.CertificatesSecret, *reconciler.Results) {
 	results := reconciler.NewResult(ctx)
 
 	certReconciler := certificates.Reconciler{
@@ -110,12 +131,12 @@ func ReconcileManagedClientCert(
 
 	clientCertSecret, err := certReconciler.ReconcileClientCertificate(ctx, secretName, commonName, orgUnit, extraLabels)
 	if err != nil {
-		return "", results.WithError(err)
+		return nil, results.WithError(err)
 	}
 
 	primaryCert, err := certificates.GetPrimaryCertificate(clientCertSecret.CertPem())
 	if err != nil {
-		return "", results.WithError(err)
+		return nil, results.WithError(err)
 	}
 
 	results.WithReconciliationState(
@@ -123,12 +144,12 @@ func ReconcileManagedClientCert(
 			RequeueAfter(certificates.ShouldRotateIn(time.Now(), primaryCert.NotAfter, certReconciler.CertRotation.RotateBefore)).
 			ReconciliationComplete(),
 	)
-	return clientCertSecret.Name, results
+	return clientCertSecret, results
 }
 
 // ReconcileUserProvidedClientCert copies a user-provided client certificate secret into the ECK-managed
-// secret with the collision-free name and soft-owner labels. This ensures the trust bundle discovery
-// and cleanup mechanisms work uniformly regardless of whether the cert was auto-generated or user-provided.
+// secret with the collision-free name, so trust source publication and cleanup work the same for generated and
+// user-provided certificates. It returns the reconciled Secret.
 func ReconcileUserProvidedClientCert(
 	ctx context.Context,
 	c k8s.Client,
@@ -137,7 +158,7 @@ func ReconcileUserProvidedClientCert(
 	targetSecretName string,
 	userSecretName string,
 	extraLabels map[string]string,
-) error {
+) (*certificates.CertificatesSecret, error) {
 	associatedNS := association.GetNamespace()
 
 	// Fetch the user-provided secret (must be in the same namespace as the associated resource).
@@ -146,18 +167,18 @@ func ReconcileUserProvidedClientCert(
 		Name:      userSecretName,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to get user-provided client certificate secret %s/%s: %w", associatedNS, userSecretName, err)
+		return nil, fmt.Errorf("failed to get user-provided client certificate secret %s/%s: %w", associatedNS, userSecretName, err)
 	}
 	if userSecret == nil {
-		return fmt.Errorf("user-provided client certificate secret %s/%s not found", associatedNS, userSecretName)
+		return nil, fmt.Errorf("user-provided client certificate secret %s/%s not found", associatedNS, userSecretName)
 	}
 
 	// Validate the user-provided secret contains the required keys.
 	if _, ok := userSecret.Data[certificates.CertFileName]; !ok {
-		return fmt.Errorf("user-provided client certificate secret %s/%s is missing required key %s", associatedNS, userSecretName, certificates.CertFileName)
+		return nil, fmt.Errorf("user-provided client certificate secret %s/%s is missing required key %s", associatedNS, userSecretName, certificates.CertFileName)
 	}
 	if _, ok := userSecret.Data[certificates.KeyFileName]; !ok {
-		return fmt.Errorf("user-provided client certificate secret %s/%s is missing required key %s", associatedNS, userSecretName, certificates.KeyFileName)
+		return nil, fmt.Errorf("user-provided client certificate secret %s/%s is missing required key %s", associatedNS, userSecretName, certificates.KeyFileName)
 	}
 
 	// Build expected labels.
@@ -172,18 +193,42 @@ func ReconcileUserProvidedClientCert(
 	}
 
 	expected := corev1.Secret{
-		ObjectMeta: k8s.ToObjectMeta(types.NamespacedName{Namespace: associatedNS, Name: targetSecretName}),
-		Data:       expectedData,
+		Namespace:   associatedNS,
+		Name:        targetSecretName,
+		Data:        expectedData,
+		Labels:      expectedLabels,
+		Annotations: assocMeta.Annotations,
 	}
-	expected.Labels = expectedLabels
-	expected.Annotations = assocMeta.Annotations
 
-	_, err = reconciler.ReconcileSecret(ctx, c, expected, association.Associated())
-	return err
+	// Validate the certificate before copying it, so that invalid material ends up in neither the managed Secret nor
+	// the client trust bundle.
+	clientCertSecret := &certificates.CertificatesSecret{Secret: expected}
+	leaf, err := certificates.GetPrimaryCertificate(clientCertSecret.CertPem())
+	if err != nil {
+		return nil, fmt.Errorf("invalid user-provided client certificate secret %s/%s: %w", associatedNS, userSecretName, err)
+	}
+	// Check that the key belongs to the leaf. In PKI mode, roles are granted to the leaf's public key, so without
+	// this check an association could use another one's certificate.
+	// Pass only the leaf: ParsePEMCerts skips PEM blocks with headers and tls.X509KeyPair does not, so with the
+	// whole chain they can disagree on which certificate is the leaf.
+	if _, err := tls.X509KeyPair(certificates.EncodePEMCert(leaf.Raw), clientCertSecret.KeyPem()); err != nil {
+		return nil, fmt.Errorf("invalid user-provided client certificate secret %s/%s: %w", associatedNS, userSecretName, err)
+	}
+
+	reconciled, err := reconciler.ReconcileSecret(ctx, c, expected, association.Associated())
+	if err != nil {
+		return nil, err
+	}
+	return &certificates.CertificatesSecret{Secret: reconciled}, nil
 }
 
-// DeleteClientCertSecret deletes the client certificate secret for the given association if it exists.
+// DeleteClientCertSecret deletes the client certificate secret for the given association if it exists, and its
+// trust source in the server namespace.
 func DeleteClientCertSecret(ctx context.Context, c k8s.Client, association commonv1.Association, associationName string) error {
 	secretName := clientCertSecretName(association, associationName)
-	return k8s.DeleteSecretIfExists(ctx, c, types.NamespacedName{Namespace: association.GetNamespace(), Name: secretName})
+	sourceNSN := types.NamespacedName{Namespace: association.GetNamespace(), Name: secretName}
+	if err := k8s.DeleteSecretIfExists(ctx, c, sourceNSN); err != nil {
+		return err
+	}
+	return certificates.DeleteClientCertTrustSource(ctx, c, association.AssociationRef().GetNamespace(), sourceNSN)
 }

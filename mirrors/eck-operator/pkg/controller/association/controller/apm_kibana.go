@@ -7,7 +7,6 @@ package controller
 import (
 	"context"
 
-	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -19,7 +18,6 @@ import (
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/operator"
 	ver "github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/version"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/elasticsearch/user"
-	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/kibana"
 	kblabel "github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/kibana/label"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/utils/k8s"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/utils/rbac"
@@ -47,8 +45,8 @@ func AddApmKibana(mgr manager.Manager, accessReviewer rbac.AccessReviewer, param
 		AssociationResourceNameLabelName:      kblabel.KibanaNameLabelName,
 		AssociationResourceNamespaceLabelName: kblabel.KibanaNamespaceLabelName,
 
-		ElasticsearchUserCreation: &association.ElasticsearchUserCreation{
-			ElasticsearchRef: getElasticsearchFromKibana,
+		ElasticsearchRef: getElasticsearchFromKibana,
+		ElasticsearchUserCreation: &association.ElasticsearchUserCreation{ //nolint:gosec
 			UserSecretSuffix: "apm-kb-user",
 			ESUserRole: func(_ commonv1.Associated) (string, error) {
 				return user.ApmAgentUserRole, nil
@@ -73,7 +71,7 @@ func getKibanaExternalURL(c k8s.Client, assoc commonv1.Association) (string, err
 	nsn := types.NamespacedName{Namespace: kb.Namespace, Name: serviceName}
 
 	// Get Kibana base path if configured
-	basePath, err := kibana.GetKibanaBasePath(kb)
+	basePath, err := kbv1.GetKibanaBasePath(kb)
 	if err != nil {
 		return "", err
 	}
@@ -122,23 +120,4 @@ func referencedKibanaStatusVersion(c k8s.Client, kbAssociation commonv1.Associat
 		return "", false, err
 	}
 	return kb.Status.Version, false, nil
-}
-
-// getElasticsearchFromKibana returns the Elasticsearch reference in which the user must be created for this association.
-func getElasticsearchFromKibana(c k8s.Client, association commonv1.Association) (bool, commonv1.AssociationRef, error) {
-	kibanaRef := association.AssociationRef()
-	if !kibanaRef.IsSet() {
-		return false, commonv1.ObjectSelector{}, nil
-	}
-
-	kb := kbv1.Kibana{}
-	err := c.Get(context.Background(), kibanaRef.NamespacedName(), &kb)
-	if errors.IsNotFound(err) {
-		return false, commonv1.ObjectSelector{}, nil
-	}
-	if err != nil {
-		return false, commonv1.ObjectSelector{}, err
-	}
-
-	return true, kb.EsAssociation().AssociationRef(), nil
 }

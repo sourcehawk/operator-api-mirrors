@@ -50,6 +50,11 @@ func deprecatedStackVersionWarning(es esv1.Elasticsearch) field.ErrorList {
 // Shorthand values take precedence at reconciliation time, so overlap means the
 // PodTemplate values are silently shadowed; the warning prompts the user to
 // pick one source of truth.
+//
+// NodeSets driven by an autoscaling policy are warned about too, even though the shorthand there is
+// written by the autoscaling controller rather than the user. The overlap is exactly the case the
+// autoscaling contract asks users to avoid, the shadowed values are the user's own, and removing
+// them from the manifest resolves it without turning autoscaling off.
 func shorthandResourcesOverrideWarning(es esv1.Elasticsearch) field.ErrorList {
 	var out field.ErrorList
 	for i := range es.Spec.NodeSets {
@@ -58,7 +63,7 @@ func shorthandResourcesOverrideWarning(es esv1.Elasticsearch) field.ErrorList {
 			fmt.Sprintf("spec.nodeSets[%d].resources", i),
 			fmt.Sprintf("spec.nodeSets[%d].podTemplate", i),
 			esv1.ElasticsearchContainerName,
-			nodeSet.Resources,
+			nodeSet.Resources.ContainerResources(),
 			nodeSet.PodTemplate,
 		)
 		if warning == "" {
@@ -95,19 +100,52 @@ func noUnsupportedSettings(es esv1.Elasticsearch) field.ErrorList {
 			errs = append(errs, field.Invalid(field.NewPath("spec").Child("nodeSets").Index(i).Child("config"), es.Spec.NodeSets[i].Config, cfgInvalidMsg))
 			continue
 		}
-		errs = append(errs, validateSettings(config, i)...)
+		errs = append(errs, validateSettings(config, i, es.Spec.Auth.PKI.Enabled)...)
 	}
 	return errs
 }
 
-func validateSettings(config *common.CanonicalConfig, index int) field.ErrorList {
-	var errs field.ErrorList
+func validateSettings(config *common.CanonicalConfig, index int, pkiEnabled bool) field.ErrorList {
 	unsupported := config.HasKeys(esv1.UnsupportedSettings)
+	errs := make(field.ErrorList, 0, len(unsupported))
 	for _, setting := range unsupported {
 		errs = append(errs, field.Forbidden(field.NewPath("spec").Child("nodeSets").Index(index).Child("config").Child(setting), unsupportedConfigErrMsg))
 	}
 	errs = append(errs, validateClientAuthentication(config, index)...)
+	if pkiEnabled {
+		errs = append(errs, validateReservedPKIRealm(config, index)...)
+	}
 	return errs
+}
+
+// validateReservedPKIRealm rejects nodeSet config using the realm name eck_managed_pki, in any realm type, or its realm
+// order, both of which are reserved for the realm ECK generates when spec.auth.pki.enabled is set. It only runs when PKI
+// is enabled, so clusters that do not use PKI and already use these settings are not made invalid.
+func validateReservedPKIRealm(config *common.CanonicalConfig, index int) field.ErrorList {
+	return commonv1.CheckReservedPKIRealmConfig(field.NewPath("spec").Child("nodeSets").Index(index).Child("config"), config)
+}
+
+// validateReservedPKIRealmInPolicyConfig rejects enabling the ECK-managed PKI realm while the StackConfigPolicy
+// Elasticsearch config applied to the cluster uses the realm name eck_managed_pki, in any realm type, or its realm
+// order. The StackConfigPolicy controller stops updating that config once PKI is enabled, but the config it wrote before
+// is still merged into elasticsearch.yml, where a duplicate realm name or order would stop Elasticsearch from starting.
+func validateReservedPKIRealmInPolicyConfig(ctx context.Context, c k8s.Client, es esv1.Elasticsearch) (field.ErrorList, error) {
+	if !es.Spec.Auth.PKI.Enabled {
+		return nil, nil
+	}
+	policyConfig, err := essettings.GetStackConfigPolicyElasticsearchConfig(ctx, c, es)
+	if err != nil || policyConfig == nil {
+		return nil, err
+	}
+	errs := commonv1.CheckReservedPKIRealmConfig(field.NewPath("spec").Child("elasticsearch").Child("config"), policyConfig)
+	if len(errs) == 0 {
+		return nil, nil
+	}
+	return field.ErrorList{field.Invalid(
+		field.NewPath("spec").Child("auth", "pki", "enabled"),
+		true,
+		fmt.Sprintf("the StackConfigPolicy Elasticsearch config applied to this cluster clashes with the ECK-managed PKI realm: %s", errs.ToAggregate()),
+	)}, nil
 }
 
 // validateClientAuthentication reports mandatory HTTP client authentication
@@ -225,11 +263,13 @@ func collectFIPSState(ctx context.Context, c k8s.Client, es esv1.Elasticsearch) 
 //   - NotIn on the topology key may make pods unschedulable depending on actual node
 //     labels, but cannot be fully validated without cluster topology knowledge.
 func validZoneAwarenessAffinityWarnings(es esv1.Elasticsearch) field.ErrorList {
-	var warnings field.ErrorList
-	for _, ref := range findNodeSelectorExpressionsForZoneAwarenessTopologyKey(es, corev1.NodeSelectorOpDoesNotExist) {
+	doesNotExist := findNodeSelectorExpressionsForZoneAwarenessTopologyKey(es, corev1.NodeSelectorOpDoesNotExist)
+	notIn := findNodeSelectorExpressionsForZoneAwarenessTopologyKey(es, corev1.NodeSelectorOpNotIn)
+	warnings := make(field.ErrorList, 0, len(doesNotExist)+len(notIn))
+	for _, ref := range doesNotExist {
 		warnings = append(warnings, field.Invalid(ref.path, ref.topologyKey, zoneAwarenessAffinityDoesNotExistWarningMsg))
 	}
-	for _, ref := range findNodeSelectorExpressionsForZoneAwarenessTopologyKey(es, corev1.NodeSelectorOpNotIn) {
+	for _, ref := range notIn {
 		warnings = append(warnings, field.Invalid(ref.path, ref.topologyKey, zoneAwarenessAffinityNotInWarningMsg))
 	}
 	return warnings
@@ -238,7 +278,8 @@ func validZoneAwarenessAffinityWarnings(es esv1.Elasticsearch) field.ErrorList {
 // settingsWarningsAndErrors splits noUnsupportedSettings results. Reserved-key
 // violations and unsupported xpack.security.http.ssl.client_authentication
 // values (Forbidden) are surfaced as non-blocking admission warnings; Invalid
-// config (unparseable canonical config) must deny admission.
+// config (unparseable canonical config, settings under the reserved eck_managed_pki
+// realm or using its reserved order) must deny admission.
 func settingsWarningsAndErrors(es esv1.Elasticsearch) (admission.Warnings, field.ErrorList) {
 	var (
 		admissionWarnings admission.Warnings
