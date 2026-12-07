@@ -24,6 +24,11 @@ const (
 	UUIDCfgMapName = "elastic-operator-uuid"
 	// UUIDCfgMapName is used for the operator UUID inside a config map.
 	UUIDCfgMapKey = "uuid"
+
+	// FieldOwner is the field manager name used by the operator for all Kubernetes write operations.
+	// The value matches the historical User-Agent-derived name ("elastic-operator") so that existing
+	// managedFields records attributed to that name are not abandoned on upgrade.
+	FieldOwner = "elastic-operator"
 )
 
 // lookup of valid distribution channels
@@ -129,12 +134,10 @@ func getOperatorUUID(ctx context.Context, clientset kubernetes.Interface, operat
 	if err != nil && apierrors.IsNotFound(err) {
 		newUUID := k8suuid.NewUUID()
 		cfgMap := corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: operatorNs,
-				Name:      UUIDCfgMapName,
-				Labels: map[string]string{
-					commonv1.RestrictWatchedResourcesLabelName: commonv1.RestrictWatchedResourcesLabelValue,
-				},
+			Namespace: operatorNs,
+			Name:      UUIDCfgMapName,
+			Labels: map[string]string{
+				commonv1.RestrictWatchedResourcesLabelName: commonv1.RestrictWatchedResourcesLabelValue,
 			},
 			Data: map[string]string{
 				UUIDCfgMapKey: string(newUUID),

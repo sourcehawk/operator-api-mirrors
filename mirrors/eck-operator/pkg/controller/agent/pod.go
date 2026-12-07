@@ -13,13 +13,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/metadata"
-
 	pkgerrors "github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	agentv1alpha1 "github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/apis/agent/v1alpha1"
@@ -30,6 +26,7 @@ import (
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/container"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/defaults"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/labels"
+	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/metadata"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/reconciler"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/tracing"
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/controller/common/version"
@@ -138,16 +135,20 @@ var (
 		},
 	}
 
+	// DefaultFleetMemoryLimits are the default memory limits applied to the Agent container in fleet mode,
+	// including when it runs Fleet Server.
+	DefaultFleetMemoryLimits = resource.MustParse("1Gi")
+
 	// defaultFleetResources defines default resources to use in case fleet mode is enabled.
 	// System+Kubernetes integrations takes Elastic Agent to 70%, Fleet Server to 60% memory
 	// usage of the below as of 7.14.0.
 	defaultFleetResources = corev1.ResourceRequirements{
 		Limits: map[corev1.ResourceName]resource.Quantity{
-			corev1.ResourceMemory: resource.MustParse("1Gi"),
+			corev1.ResourceMemory: DefaultFleetMemoryLimits,
 			corev1.ResourceCPU:    resource.MustParse("200m"),
 		},
 		Requests: map[corev1.ResourceName]resource.Quantity{
-			corev1.ResourceMemory: resource.MustParse("1Gi"),
+			corev1.ResourceMemory: DefaultFleetMemoryLimits,
 			corev1.ResourceCPU:    resource.MustParse("200m"),
 		},
 	}
@@ -160,7 +161,7 @@ var (
 	}
 )
 
-func buildPodTemplate(params Params, fleetCerts *certificates.CertificatesSecret, fleetToken EnrollmentAPIKey, configHash hash.Hash32, esClientCertSecretName string, clientAuthRequired bool) (corev1.PodTemplateSpec, error) {
+func buildPodTemplate(params Params, fleetCerts *certificates.CertificatesSecret, fleetToken EnrollmentAPIKey, configHash hash.Hash32, esClientCertSecretName, esCASecretName string, clientAuthRequired bool) (corev1.PodTemplateSpec, error) {
 	defer tracing.Span(&params.Context)()
 	spec := &params.Agent.Spec
 	builder := defaults.NewPodTemplateBuilder(params.GetPodTemplate(), ContainerName)
@@ -171,13 +172,14 @@ func buildPodTemplate(params Params, fleetCerts *certificates.CertificatesSecret
 			ConfigVolumeName,
 			path.Join(ConfigMountPath, ConfigFileName),
 			ConfigFileName,
-			0440),
+			0444, // need to give public read access here. See https://github.com/elastic/elastic-agent/issues/16644
+		),
 	}
 
 	// fleet mode requires some special treatment
 	if spec.FleetModeEnabled() {
 		var err error
-		if builder, err = amendBuilderForFleetMode(params, fleetCerts, fleetToken, builder, configHash, esClientCertSecretName, clientAuthRequired); err != nil {
+		if builder, err = amendBuilderForFleetMode(params, fleetCerts, fleetToken, builder, configHash, esClientCertSecretName, esCASecretName, clientAuthRequired); err != nil {
 			return corev1.PodTemplateSpec{}, err
 		}
 		if params.AgentVersion.GTE(agentv1alpha1.FleetAdvancedConfigMinVersion) {
@@ -204,7 +206,7 @@ func buildPodTemplate(params Params, fleetCerts *certificates.CertificatesSecret
 	}
 
 	// all volumes with CAs of direct associations
-	caAssocVols, err := getVolumesFromAssociations(params.Agent.GetAssociations())
+	caAssocVols, err := getVolumesFromAssociations(params.Agent.GetAssociations(), spec.FleetModeEnabled())
 	if err != nil {
 		return corev1.PodTemplateSpec{}, err
 	}
@@ -240,13 +242,13 @@ func fleetConfigPath(v version.Version) string {
 	return DataMountPath
 }
 
-func amendBuilderForFleetMode(params Params, fleetCerts *certificates.CertificatesSecret, fleetToken EnrollmentAPIKey, builder *defaults.PodTemplateBuilder, configHash hash.Hash, esClientCertSecretName string, clientAuthRequired bool) (*defaults.PodTemplateBuilder, error) {
+func amendBuilderForFleetMode(params Params, fleetCerts *certificates.CertificatesSecret, fleetToken EnrollmentAPIKey, builder *defaults.PodTemplateBuilder, configHash hash.Hash, esClientCertSecretName, esCASecretName string, clientAuthRequired bool) (*defaults.PodTemplateBuilder, error) {
 	esAssociation, err := getRelatedEsAssoc(params)
 	if err != nil {
 		return nil, err
 	}
 
-	builder, err = applyRelatedEsAssoc(params.Agent, esAssociation, esClientCertSecretName, builder)
+	builder, err = applyRelatedEsAssoc(params.Agent, esAssociation, esCASecretName, esClientCertSecretName, builder)
 	if err != nil {
 		return nil, err
 	}
@@ -321,12 +323,10 @@ func applyEnvVars(params Params, fleetToken EnrollmentAPIKey, certs *certificate
 	})
 
 	envVarsSecret := corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      EnvVarsSecretName(params.Agent.Name),
-			Namespace: params.Agent.Namespace,
-			Labels:    labels.AddCredentialsLabel(params.Agent.GetIdentityLabels()),
-		},
-		Data: map[string][]byte{},
+		Name:      EnvVarsSecretName(params.Agent.Name),
+		Namespace: params.Agent.Namespace,
+		Labels:    labels.AddCredentialsLabel(params.Agent.GetIdentityLabels()),
+		Data:      map[string][]byte{},
 	}
 	for _, kv := range sortedVars {
 		k, v := kv.k, kv.v
@@ -394,7 +394,7 @@ func getRelatedEsAssoc(params Params) (commonv1.Association, error) {
 	return esAssociation, nil
 }
 
-func applyRelatedEsAssoc(agent agentv1alpha1.Agent, esAssociation commonv1.Association, esClientCertSecretName string, builder *defaults.PodTemplateBuilder) (*defaults.PodTemplateBuilder, error) {
+func applyRelatedEsAssoc(agent agentv1alpha1.Agent, esAssociation commonv1.Association, esCASecretName, esClientCertSecretName string, builder *defaults.PodTemplateBuilder) (*defaults.PodTemplateBuilder, error) {
 	if esAssociation == nil {
 		return builder, nil
 	}
@@ -403,9 +403,17 @@ func applyRelatedEsAssoc(agent agentv1alpha1.Agent, esAssociation commonv1.Assoc
 	if err != nil {
 		return nil, err
 	}
-	if assocConf.CAIsConfigured() {
+	// Mount the Elasticsearch CA for TLS verification. For fleet-managed agents esCASecretName
+	// is set to the CA copy reconciled in the agent's namespace (same name for same-namespace
+	// deployments, hashed name for cross-namespace). For Fleet Server it falls back to the CA
+	// from its own ES association conf.
+	caSecret := esCASecretName
+	if caSecret == "" && assocConf.CAIsConfigured() {
+		caSecret = assocConf.GetCASecretName()
+	}
+	if caSecret != "" {
 		builder = builder.WithVolumeLikes(volume.NewSecretVolumeWithMountPath(
-			assocConf.GetCASecretName(),
+			caSecret,
 			fmt.Sprintf("%s-certs", esAssociation.AssociationType()),
 			CertificatesDir(esAssociation),
 		))
@@ -488,12 +496,26 @@ func writeEsAssocToConfigHash(params Params, esAssociation commonv1.Association,
 	)
 }
 
-func getVolumesFromAssociations(associations []commonv1.Association) ([]volume.VolumeLike, error) {
+// shouldSkipVolumeMount centralises association-type skip decisions for getVolumesFromAssociations.
+// Adding a new association type that needs special-cased volume handling belongs here.
+func shouldSkipVolumeMount(assocType commonv1.AssociationType, fleetModeEnabled bool) bool {
+	switch assocType {
+	case commonv1.KibanaAssociationType:
+		// Kibana is operator-only; no cert mount needed in agent pods.
+		return true
+	case commonv1.ElasticsearchAssociationType:
+		// For fleet mode, applyRelatedEsAssoc already mounts both the CA and the client cert
+		// (CA as a plain secret volume, client cert at FleetManagedAgentClientCertDir).
+		return fleetModeEnabled
+	default:
+		return false
+	}
+}
+
+func getVolumesFromAssociations(associations []commonv1.Association, fleetModeEnabled bool) ([]volume.VolumeLike, error) {
 	var vols []volume.VolumeLike
 	for i, assoc := range associations {
-		// the Kibana association is only used by the operator to interact with the Kibana Fleet API but
-		// not by the individual Elastic Agent Pods. There is therefore no need to mount the Kibana certificate secret.
-		if assoc.AssociationType() == commonv1.KibanaAssociationType {
+		if shouldSkipVolumeMount(assoc.AssociationType(), fleetModeEnabled) {
 			continue
 		}
 		assocConf, err := assoc.AssociationConf()
@@ -723,6 +745,7 @@ func populateFleetServerESConfig(ctx context.Context, agent agentv1alpha1.Agent,
 	if esConnectionSettings.credentials.HasServiceAccountToken() {
 		fleetServerCfg[FleetServerServiceToken] = esConnectionSettings.credentials.ServiceAccountToken
 	} else {
+		// NoAuthRequired() (PKI) is unreachable here: Fleet mode rejects PKI at admission and at runtime.
 		fleetServerCfg[FleetServerElasticsearchUsername] = esConnectionSettings.credentials.Username
 		fleetServerCfg[FleetServerElasticsearchPassword] = esConnectionSettings.credentials.Password
 	}
@@ -733,13 +756,10 @@ func populateFleetServerESConfig(ctx context.Context, agent agentv1alpha1.Agent,
 	}
 
 	if esAssocConf.ClientCertIsConfigured() {
-		esAssoc, err := association.SingleAssociationOfType(agent.GetAssociations(), commonv1.ElasticsearchAssociationType)
-		if err != nil {
-			return err
-		}
-		clientCertDir := associationClientCertificatesDir(esAssoc)
-		fleetServerCfg[FleetServerESCert] = path.Join(clientCertDir, certificates.CertFileName)
-		fleetServerCfg[FleetServerESCertKey] = path.Join(clientCertDir, certificates.KeyFileName)
+		// FleetManagedAgentClientCertDir is mounted by applyRelatedEsAssoc; reuse
+		// the same path.
+		fleetServerCfg[FleetServerESCert] = path.Join(FleetManagedAgentClientCertDir, certificates.CertFileName)
+		fleetServerCfg[FleetServerESCertKey] = path.Join(FleetManagedAgentClientCertDir, certificates.KeyFileName)
 	}
 
 	return nil
@@ -749,9 +769,7 @@ func secretSource(name, key string) *corev1.EnvVarSource {
 	f := false
 	return &corev1.EnvVarSource{
 		SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{
-				Name: EnvVarsSecretName(name),
-			},
+			Name:     EnvVarsSecretName(name),
 			Key:      key,
 			Optional: &f,
 		},
@@ -759,18 +777,6 @@ func secretSource(name, key string) *corev1.EnvVarSource {
 }
 
 func cleanupEnvVarsSecret(params Params) error {
-	var envVarsSecret corev1.Secret
-	if err := params.Client.Get(
-		params.Context,
-		types.NamespacedName{Name: EnvVarsSecretName(params.Agent.Name), Namespace: params.Agent.Namespace},
-		&envVarsSecret,
-	); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return err
-		}
-	} else if err := params.Client.Delete(params.Context, &envVarsSecret); err != nil {
-		return err
-	}
-
-	return nil
+	return k8s.DeleteSecretIfExists(params.Context, params.Client,
+		types.NamespacedName{Name: EnvVarsSecretName(params.Agent.Name), Namespace: params.Agent.Namespace})
 }

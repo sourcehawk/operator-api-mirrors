@@ -11,7 +11,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -26,6 +25,16 @@ import (
 	"github.com/sourcehawk/operator-api-mirrors/mirrors/eck-operator/pkg/utils/rbac"
 )
 
+// ValidateAssociationInfo returns an error if the invariants of info are violated.
+// ElasticsearchRef must be set whenever ElasticsearchUserCreation is non-nil: without it
+// the reconciler would attempt ES user creation against a zero-value Elasticsearch object.
+func ValidateAssociationInfo(info AssociationInfo) error {
+	if info.ElasticsearchUserCreation != nil && info.ElasticsearchRef == nil {
+		return fmt.Errorf("AssociationInfo %q: ElasticsearchRef must be set when ElasticsearchUserCreation is non-nil", info.AssociationName)
+	}
+	return nil
+}
+
 // AddAssociationController sets up and starts an association controller for the given associationInfo.
 func AddAssociationController(
 	mgr manager.Manager,
@@ -33,22 +42,17 @@ func AddAssociationController(
 	params operator.Parameters,
 	associationInfo AssociationInfo,
 ) error {
-	// Derive the referenced resource Kind from the scheme at setup time,
-	// making the relationship with ReferencedObjTemplate explicit and unbreakable.
-	referencedResourceKind, err := referencedObjKind(mgr, associationInfo.ReferencedObjTemplate())
-	if err != nil {
+	if err := ValidateAssociationInfo(associationInfo); err != nil {
 		return err
 	}
-
 	controllerName := associationInfo.AssociationName + "-association-controller"
 	r := &Reconciler{
-		AssociationInfo:        associationInfo,
-		Client:                 mgr.GetClient(),
-		accessReviewer:         accessReviewer,
-		watches:                watches.NewDynamicWatches(),
-		recorder:               mgr.GetEventRecorder(controllerName),
-		Parameters:             params,
-		referencedResourceKind: referencedResourceKind,
+		AssociationInfo: associationInfo,
+		Client:          mgr.GetClient(),
+		accessReviewer:  accessReviewer,
+		watches:         watches.NewDynamicWatches(),
+		recorder:        mgr.GetEventRecorder(controllerName),
+		Parameters:      params,
 	}
 	c, err := common.NewNamespacedController(mgr, controllerName, r, params, namespaceFlipRequests(mgr.GetCache(), r))
 	if err != nil {
@@ -140,16 +144,4 @@ func namespaceFlipRequests(cache cache.Cache, r *Reconciler) func(context.Contex
 		}
 		return reqs
 	}
-}
-
-// referencedObjKind derives the Kind of the referenced resource from the manager's scheme.
-func referencedObjKind(mgr manager.Manager, obj client.Object) (string, error) {
-	gvks, _, err := mgr.GetScheme().ObjectKinds(obj)
-	if err != nil {
-		return "", fmt.Errorf("failed to derive Kind for %T: %w", obj, err)
-	}
-	if len(gvks) == 0 || gvks[0].Kind == "" {
-		return "", fmt.Errorf("no GVK found for %T", obj)
-	}
-	return gvks[0].Kind, nil
 }
